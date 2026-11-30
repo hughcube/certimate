@@ -1,0 +1,73 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "17 1 * * *"   # UTC 01:17 = 北京 09:17
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name  "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git remote add upstream https://github.com/certimate-go/certimate.git 2>/dev/null || true
+
+      - name: Fetch upstream refs
+        run: |
+          git fetch --prune --no-tags upstream "+refs/heads/*:refs/remotes/upstream/*"
+          git fetch upstream "+refs/tags/*:refs/upstream-tags/*"
+
+      - name: "Patch tags: git@github.com: -> https://github.com/"
+        run: |
+          set -eu
+          git checkout -q main
+          for ref in $(git for-each-ref --format="%(refname:strip=2)" refs/upstream-tags/); do
+            SRC="refs/upstream-tags/$ref"
+            git show "$SRC:.gitmodules" >/dev/null 2>&1 || continue
+            if git rev-parse -q --verify "refs/tags/$ref" >/dev/null; then
+              git show "refs/tags/$ref:.gitmodules" 2>/dev/null | grep -qE "git@github\.com:|ssh://git@github\.com/" || continue
+            fi
+            echo "[sync] patching $ref"
+            git checkout -q -B sync-tmp "$SRC"
+            sed -i -e "s#git@github\.com:#https://github.com/#g" -e "s#ssh://git@github\.com/#https://github.com/#g" .gitmodules
+            if git diff --quiet; then
+              git tag -f "$ref" "$SRC"
+            else
+              git commit -qam "chore(sync): rewrite submodule url to https for $ref"
+              git tag -f "$ref"
+            fi
+          done
+          git checkout -q main
+
+      - name: Push tags
+        run: git push origin --tags --force
+
+      - name: Merge upstream into main (best effort)
+        continue-on-error: true
+        run: |
+          set -eu
+          git checkout -q main
+          if git merge-base --is-ancestor refs/remotes/upstream/main HEAD; then
+            echo "[sync] main already contains upstream/main"
+            exit 0
+          fi
+          git merge --no-edit -m "chore(sync): merge upstream" refs/remotes/upstream/main
+          if [ -f .gitmodules ]; then
+            sed -i -e "s#git@github\.com:#https://github.com/#g" .gitmodules
+            if ! git diff --quiet; then git commit -qam "chore(sync): rewrite submodule url to https"; fi
+          fi
+          git push origin main
